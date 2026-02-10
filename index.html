@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Radish – Generative Language</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Urbanist:wght@300;600;800&display=swap');
+* { margin: 0; padding: 0; }
+body { background: #080808; overflow: hidden; }
+canvas { display: block; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const C = document.getElementById('c');
+const ctx = C.getContext('2d');
+let W, H;
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  C.width = W * dpr; C.height = H * dpr;
+  C.style.width = W + 'px'; C.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+addEventListener('resize', resize);
+
+let mx = -1, my = -1;
+let clickedIdx = -1;
+let pendingClick = false;
+addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
+addEventListener('mouseleave', () => { mx = -1; my = -1; });
+addEventListener('click', () => { pendingClick = true; });
+addEventListener('keydown', e => { if (e.key === 'Escape') clickedIdx = -1; });
+
+// ── Seeded RNG (mulberry32) ──
+function makeRng(seed) {
+  return function() {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+// ── Generate pixel glyph on a 5×7 internal grid ──
+function genGlyph(idx) {
+  const r = makeRng(idx * 7919 + 31);
+  const G = 5; // columns
+  const R = 7; // rows
+  const pixels = []; // array of [col, row] filled cells
+
+  // Generate a structured pixel character
+  const style = r() * 4 | 0;
+  const symmetric = r() > 0.35; // most glyphs have vertical symmetry
+  const halfG = Math.ceil(G / 2);
+
+  // Fill pixels based on style
+  for (let row = 0; row < R; row++) {
+    const cols = symmetric ? halfG : G;
+    for (let col = 0; col < cols; col++) {
+      let fill = false;
+      switch (style) {
+        case 0: // dense: ~45% fill
+          fill = r() < 0.45;
+          break;
+        case 1: // outline-ish: edges more likely
+          fill = (row === 0 || row === R - 1 || col === 0 || col === cols - 1) ? r() < 0.6 : r() < 0.2;
+          break;
+        case 2: // vertical strokes
+          fill = r() < (col % 2 === 0 ? 0.55 : 0.15);
+          break;
+        case 3: // diagonal
+          fill = r() < (Math.abs(row - col * R / G) < 2 ? 0.6 : 0.15);
+          break;
+      }
+      if (fill) {
+        pixels.push([col, row]);
+        if (symmetric && col < G - 1 - col) {
+          pixels.push([G - 1 - col, row]);
+        }
+      }
+    }
+  }
+
+  // Ensure at least some pixels
+  if (pixels.length < 3) {
+    pixels.push([2, 0], [2, 3], [2, 6]);
+  }
+
+  // Convert to sequential stroke order (top-to-bottom, left-to-right)
+  pixels.sort((a, b) => a[1] !== b[1] ? a[1] - b[1] : a[0] - b[0]);
+
+  // Deduplicate
+  const seen = new Set();
+  const unique = pixels.filter(([c, rr]) => {
+    const k = c + ',' + rr;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  return { pixels: unique, gridW: G, gridR: R };
+}
+
+// Pre-generate glyphs
+const MAX_G = 600;
+const glyphs = Array.from({ length: MAX_G }, (_, i) => genGlyph(i));
+
+// ── Radish dictionary (name + meaning) ──
+const DICT = [
+  { n: 'SEED',   m: 'love, beginning, new life' },
+  { n: 'ROOT',   m: 'foundation, ancestry, depth' },
+  { n: 'SUN',    m: 'radiance, truth, presence' },
+  { n: 'PATH',   m: 'direction, journey, purpose' },
+  { n: 'FLOW',   m: 'grace, movement, surrender' },
+  { n: 'PULSE',  m: 'heartbeat, rhythm, aliveness' },
+  { n: 'WAVE',   m: 'change, return, cycles' },
+  { n: 'CORE',   m: 'self, essence, center' },
+  { n: 'VOID',   m: 'potential, emptiness, freedom' },
+  { n: 'LINK',   m: 'bond, connection, trust' },
+  { n: 'NODE',   m: 'convergence, meeting, choice' },
+  { n: 'BEAM',   m: 'clarity, focus, illumination' },
+  { n: 'GLOW',   m: 'warmth, comfort, inner light' },
+  { n: 'ARC',    m: 'growth, trajectory, story' },
+  { n: 'FOLD',   m: 'complexity, layers, meaning' },
+  { n: 'LOOP',   m: 'repetition, practice, ritual' },
+  { n: 'DRIFT',  m: 'wandering, exploration, letting go' },
+  { n: 'SPARK',  m: 'inspiration, ignition, first thought' },
+  { n: 'BLOOM',  m: 'flourishing, beauty, timing' },
+  { n: 'SHIFT',  m: 'transformation, pivot, awakening' },
+  { n: 'ECHO',   m: 'memory, resonance, legacy' },
+  { n: 'VEIL',   m: 'mystery, hidden truth, patience' },
+  { n: 'GATE',   m: 'threshold, permission, entry' },
+  { n: 'FLUX',   m: 'uncertainty, motion, adaptation' },
+  { n: 'ORBIT',  m: 'devotion, gravity, belonging' },
+  { n: 'SHARD',  m: 'fragment, survival, sharpness' },
+  { n: 'EMBER',  m: 'persistence, quiet fire, hope' },
+  { n: 'MYTH',   m: 'story, belief, collective dream' },
+  { n: 'RITE',   m: 'ceremony, passage, intention' },
+  { n: 'SIGN',   m: 'signal, omen, communication' },
+  { n: 'RUNE',   m: 'ancient knowledge, encoding, power' },
+  { n: 'MARK',   m: 'identity, proof, imprint' },
+  { n: 'CREST',  m: 'peak, achievement, pride' },
+  { n: 'SIGIL',  m: 'protection, will, focus' },
+  { n: 'TRACE',  m: 'evidence, footprint, presence' },
+  { n: 'LIGHT',  m: 'understanding, revelation, energy' },
+  { n: 'FORM',   m: 'structure, body, vessel' },
+  { n: 'DUST',   m: 'humility, impermanence, origin' },
+  { n: 'HAZE',   m: 'confusion, transition, dawn' },
+  { n: 'RING',   m: 'commitment, eternity, unity' },
+  { n: 'CROWN',  m: 'sovereignty, responsibility, vision' },
+  { n: 'STONE',  m: 'endurance, silence, weight' },
+  { n: 'EDGE',   m: 'risk, boundary, sharpness' },
+  { n: 'FLAME',  m: 'passion, destruction, rebirth' },
+  { n: 'THORN',  m: 'defense, pain, growth' },
+  { n: 'SALT',   m: 'preservation, tears, wisdom' },
+  { n: 'BONE',   m: 'structure, mortality, truth' },
+  { n: 'IRON',   m: 'will, discipline, forging' },
+  { n: 'SILK',   m: 'elegance, softness, craft' },
+  { n: 'VALE',   m: 'shelter, quiet, solitude' },
+  { n: 'SHORE',  m: 'limit, meeting point, rest' },
+  { n: 'REEF',   m: 'hidden depth, fragility, life' },
+  { n: 'MIST',   m: 'illusion, gentleness, mystery' },
+  { n: 'FROST',  m: 'stillness, clarity, pause' },
+  { n: 'DUSK',   m: 'ending, reflection, peace' },
+  { n: 'DAWN',   m: 'renewal, first light, courage' },
+  { n: 'NOON',   m: 'fullness, peak, awareness' },
+  { n: 'STAR',   m: 'aspiration, distance, guidance' },
+  { n: 'COMET',  m: 'urgency, rarity, wonder' },
+  { n: 'ASH',    m: 'aftermath, release, cleansing' },
+  { n: 'CLAY',   m: 'potential, shaping, softness' },
+  { n: 'MOSS',   m: 'patience, slow growth, time' },
+  { n: 'REED',   m: 'flexibility, voice, resilience' },
+  { n: 'VINE',   m: 'reach, ambition, intertwining' },
+  { n: 'PYRE',   m: 'sacrifice, honor, letting go' },
+  { n: 'WELL',   m: 'source, depth, nourishment' },
+  { n: 'FONT',   m: 'origin, spring, expression' },
+  { n: 'TOKEN',  m: 'symbol, exchange, remembrance' },
+  { n: 'CIPHER', m: 'secret, code, intelligence' },
+  { n: 'GRID',   m: 'order, system, foundation' },
+  { n: 'FIELD',  m: 'openness, possibility, harvest' },
+  { n: 'SCOPE',  m: 'vision, range, ambition' },
+  { n: 'DEPTH',  m: 'understanding, immersion, truth' },
+  { n: 'LAYER',  m: 'complexity, protection, reveal' },
+  { n: 'PHASE',  m: 'stage, timing, evolution' },
+  { n: 'SURGE',  m: 'momentum, power, breakthrough' },
+  { n: 'FORGE',  m: 'creation, heat, effort' },
+  { n: 'YIELD',  m: 'generosity, harvest, surrender' },
+  { n: 'BIND',   m: 'commitment, contract, unity' },
+  { n: 'CAST',   m: 'intention, throw, fate' },
+  { n: 'WARP',   m: 'distortion, speed, bending' },
+  { n: 'WEAVE',  m: 'connection, craft, narrative' },
+  { n: 'KNOT',   m: 'memory, bond, complexity' },
+  { n: 'LOOM',   m: 'anticipation, creation, structure' },
+  { n: 'PIVOT',  m: 'turning point, decision, balance' },
+  { n: 'PRISM',  m: 'perspective, spectrum, refraction' },
+  { n: 'LENS',   m: 'focus, truth, seeing clearly' },
+  { n: 'MIRROR', m: 'reflection, self, duality' },
+  { n: 'HAVEN',  m: 'safety, home, belonging' },
+  { n: 'DRIFT',  m: 'release, flow, surrender' },
+  { n: 'ANVIL',  m: 'resilience, craft, impact' },
+  { n: 'CAIRN',  m: 'memory, direction, tribute' },
+  { n: 'GLYPH',  m: 'meaning, inscription, permanence' },
+  { n: 'HELM',   m: 'guidance, control, leadership' },
+  { n: 'OAK',    m: 'strength, time, shelter' },
+  { n: 'QUILL',  m: 'authorship, record, expression' },
+  { n: 'RELIC',  m: 'history, value, reverence' },
+  { n: 'TIDE',   m: 'inevitability, pull, rhythm' },
+  { n: 'URN',    m: 'vessel, memory, containment' },
+  { n: 'WREN',   m: 'smallness, song, joy' },
+];
+function getEntry(idx) { return DICT[idx % DICT.length]; }
+
+// ── Cycle timing ──
+const CYCLE = 3.5;
+
+function drawGlyphCell(cx, cy, size, idx, t, dim, isOverlay) {
+  const glyph = glyphs[idx % MAX_G];
+  const { pixels, gridW, gridR } = glyph;
+  const offset = (idx * 0.43) % CYCLE;
+  const phase = ((t + offset) % CYCLE) / CYCLE;
+
+  // 0–0.50: type pixels one by one
+  // 0.50–0.78: hold
+  // 0.78–1.0: fade out
+  const drawProg = Math.min(phase / 0.50, 1);
+  const fadeAlpha = phase > 0.78 ? Math.max(0, 1 - (phase - 0.78) / 0.22) : 1;
+  const baseAlpha = (dim ? 0.1 : (isOverlay ? 0.9 : 0.65)) * fadeAlpha;
+
+  if (baseAlpha < 0.01) return;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Pixel grid dimensions within the cell
+  const pad = size * 0.12;
+  const innerW = size - pad * 2;
+  const innerH = size - pad * 2;
+  const pxW = innerW / gridW;
+  const pxH = innerH / gridR;
+  const pxSize = Math.min(pxW, pxH);
+  const gapPx = pxSize * 0.12;
+  const startX = -((gridW * pxSize) / 2);
+  const startY = -((gridR * pxSize) / 2);
+
+  // Faint pixel grid (empty cells)
+  if (!dim) {
+    for (let row = 0; row < gridR; row++) {
+      for (let col = 0; col < gridW; col++) {
+        const x = startX + col * pxSize + gapPx;
+        const y = startY + row * pxSize + gapPx;
+        const s = pxSize - gapPx * 2;
+        ctx.fillStyle = `rgba(252,225,132,${isOverlay ? 0.03 : 0.012})`;
+        ctx.fillRect(x, y, s, s);
+      }
+    }
+  }
+
+  // Draw pixels sequentially (typing effect)
+  const n = pixels.length;
+  const visibleCount = Math.floor(drawProg * n);
+  const partialProg = (drawProg * n) - visibleCount; // 0→1 for the currently typing pixel
+
+  for (let i = 0; i <= visibleCount && i < n; i++) {
+    const [col, row] = pixels[i];
+    const x = startX + col * pxSize + gapPx;
+    const y = startY + row * pxSize + gapPx;
+    const s = pxSize - gapPx * 2;
+
+    const isCurrent = (i === visibleCount && i < n);
+    const scale = isCurrent ? partialProg : 1;
+
+    if (scale < 0.01) continue;
+
+    // Pixel block
+    const a = baseAlpha * scale;
+    ctx.fillStyle = `rgba(252,225,132,${a})`;
+    const offset2 = s * (1 - scale) * 0.5;
+    ctx.fillRect(x + offset2, y + offset2, s * scale, s * scale);
+
+    // Bright cursor on currently typing pixel
+    if (isCurrent && scale > 0.1 && scale < 0.95) {
+      ctx.fillStyle = `rgba(255,250,230,${a * 0.6})`;
+      ctx.fillRect(x + offset2, y + offset2, s * scale, s * scale);
+    }
+  }
+
+  // Blinking cursor after last typed pixel (during hold phase)
+  if (drawProg >= 1 && phase < 0.78) {
+    const blink = Math.sin(t * 6) > 0;
+    if (blink && n > 0) {
+      const [lastC, lastR] = pixels[n - 1];
+      // Cursor on next position
+      const cursorCol = lastC + 1 < gridW ? lastC + 1 : 0;
+      const cursorRow = lastC + 1 < gridW ? lastR : lastR + 1;
+      if (cursorRow < gridR) {
+        const cx2 = startX + cursorCol * pxSize + gapPx;
+        const cy2 = startY + cursorRow * pxSize + gapPx;
+        const s = pxSize - gapPx * 2;
+        ctx.fillStyle = `rgba(252,225,132,${baseAlpha * 0.4})`;
+        ctx.fillRect(cx2, cy2, s * 0.2, s);
+      }
+    }
+  }
+
+  // Cell border
+  if (!isOverlay) {
+    const bHalf = size / 2 - 1;
+    ctx.strokeStyle = `rgba(252,225,132,${dim ? 0.01 : 0.03})`;
+    ctx.lineWidth = 0.5;
+    ctx.strokeRect(-bHalf, -bHalf, bHalf * 2, bHalf * 2);
+  }
+
+  ctx.restore();
+}
+
+// ── Hover state ──
+let hovIdx = -1;
+let hovScale = 0;
+
+// Smooth per-cell hover glow
+let hovGlow = 0;
+let hovGlowIdx = -1;
+
+let t = 0;
+
+function frame() {
+  t += 0.016;
+
+  ctx.fillStyle = '#080808';
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Page title ──
+  ctx.save();
+  ctx.globalAlpha = 0.08;
+  ctx.fillStyle = '#FCE184';
+  ctx.font = '600 11px Urbanist, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.letterSpacing = '4px';
+  ctx.fillText('RADISH', 20, 28);
+  ctx.globalAlpha = 0.04;
+  ctx.font = '300 10px Urbanist, sans-serif';
+  ctx.letterSpacing = '1px';
+  ctx.fillText('generative language system', 20, 42);
+  ctx.restore();
+
+  // Responsive grid
+  const cellTarget = 80;
+  const gap = 5;
+  const cols = Math.max(3, Math.floor((W - gap) / (cellTarget + gap)));
+  const rows = Math.max(2, Math.floor((H - gap) / (cellTarget + gap)));
+  const cellSize = Math.min((W - gap * (cols + 1)) / cols, (H - gap * (rows + 1)) / rows);
+
+  const totalW = cols * cellSize + (cols - 1) * gap;
+  const totalH = rows * cellSize + (rows - 1) * gap;
+  const offX = (W - totalW) / 2;
+  const offY = (H - totalH) / 2;
+
+  // Find cell under mouse
+  hovIdx = -1;
+  if (mx >= 0) {
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const cx = offX + col * (cellSize + gap) + cellSize / 2;
+        const cy = offY + row * (cellSize + gap) + cellSize / 2;
+        if (Math.abs(mx - cx) < cellSize / 2 && Math.abs(my - cy) < cellSize / 2) {
+          hovIdx = row * cols + col;
+        }
+      }
+    }
+  }
+
+  // Handle click: open overlay on cell, click again or outside to close
+  if (pendingClick) {
+    pendingClick = false;
+    if (clickedIdx >= 0) {
+      clickedIdx = -1; // close overlay
+    } else if (hovIdx >= 0) {
+      clickedIdx = hovIdx; // open overlay for this cell
+    }
+  }
+
+  const activeIdx = clickedIdx >= 0 ? clickedIdx : -1;
+  const targetScale = activeIdx >= 0 ? 1 : 0;
+  hovScale += (targetScale - hovScale) * 0.14;
+
+  const showOverlay = hovScale > 0.02;
+
+  // Smooth hover glow tracking
+  if (hovIdx >= 0 && activeIdx < 0) {
+    if (hovGlowIdx !== hovIdx) { hovGlowIdx = hovIdx; hovGlow = 0; }
+    hovGlow += (1 - hovGlow) * 0.18;
+  } else {
+    hovGlow *= 0.85;
+    if (hovGlow < 0.01) hovGlowIdx = -1;
+  }
+
+  // Draw grid cells
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const cx = offX + col * (cellSize + gap) + cellSize / 2;
+      const cy = offY + row * (cellSize + gap) + cellSize / 2;
+      const idx = row * cols + col;
+      const dim = showOverlay;
+      const isHov = (idx === hovGlowIdx && hovGlow > 0.01 && !showOverlay);
+
+      // Radial spotlight behind hovered cell
+      if (isHov) {
+        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, cellSize * 1.2);
+        g.addColorStop(0, `rgba(252,225,132,${hovGlow * 0.07})`);
+        g.addColorStop(1, 'transparent');
+        ctx.fillStyle = g;
+        ctx.fillRect(cx - cellSize * 1.5, cy - cellSize * 1.5, cellSize * 3, cellSize * 3);
+      }
+
+      drawGlyphCell(cx, cy, cellSize, idx, t, dim, false);
+
+      // Yellow stroke on hovered cell
+      if (isHov) {
+        const bHalf = cellSize / 2 - 1;
+        ctx.strokeStyle = `rgba(252,225,132,${hovGlow * 0.25})`;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx - bHalf, cy - bHalf, bHalf * 2, bHalf * 2);
+      }
+
+      // Highlight border on active (clicked) cell
+      if (idx === activeIdx) {
+        const bHalf = cellSize / 2;
+        ctx.strokeStyle = `rgba(252,225,132,${0.15 * hovScale})`;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cx - bHalf, cy - bHalf, cellSize, cellSize);
+      }
+    }
+  }
+
+  // ── Hover popup card (floats above cell) ──
+  if (hovGlow > 0.05 && hovGlowIdx >= 0 && !showOverlay) {
+    const a = hovGlow;
+    const entry = getEntry(hovGlowIdx);
+
+    // Find cell position
+    const hCol = hovGlowIdx % cols;
+    const hRow = Math.floor(hovGlowIdx / cols);
+    const hcx = offX + hCol * (cellSize + gap) + cellSize / 2;
+    const hcy = offY + hRow * (cellSize + gap) + cellSize / 2;
+
+    // Card dimensions
+    const cardW = cellSize * 2.2;
+    const cardH = cellSize * 2.6;
+    const glyphSize = cellSize * 1.4;
+
+    // Position above the cell, clamp to viewport
+    let cardX = hcx - cardW / 2;
+    let cardY = hcy - cellSize / 2 - cardH - 8;
+    // If too high, show below
+    if (cardY < 8) cardY = hcy + cellSize / 2 + 8;
+    // Clamp horizontal
+    cardX = Math.max(8, Math.min(W - cardW - 8, cardX));
+
+    ctx.save();
+    ctx.globalAlpha = a;
+
+    // Card bg
+    ctx.fillStyle = 'rgba(14,14,14,0.95)';
+    ctx.strokeStyle = `rgba(252,225,132,0.12)`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Glyph in card (bigger)
+    ctx.save();
+    ctx.globalAlpha = a * 0.95;
+    drawGlyphCell(cardX + cardW / 2, cardY + glyphSize * 0.45, glyphSize, hovGlowIdx, t, false, true);
+    ctx.restore();
+
+    // Name tag
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#FCE184';
+    ctx.font = '800 ' + Math.round(cardW * 0.1) + 'px Urbanist, sans-serif';
+    ctx.globalAlpha = a * 0.8;
+    ctx.fillText(entry.n, cardX + cardW / 2, cardY + cardH - cardH * 0.22);
+
+    // Meaning quote
+    ctx.font = '300 ' + Math.round(cardW * 0.065) + 'px Urbanist, sans-serif';
+    ctx.globalAlpha = a * 0.3;
+    ctx.fillText(entry.m, cardX + cardW / 2, cardY + cardH - cardH * 0.1);
+
+    ctx.restore();
+  }
+
+  // Hover overlay
+  if (hovScale > 0.01 && activeIdx >= 0) {
+    const a = hovScale;
+
+    // Dim backdrop
+    ctx.fillStyle = `rgba(8,8,8,${a * 0.55})`;
+    ctx.fillRect(0, 0, W, H);
+
+    // Panel size
+    const ps = Math.min(W, H) * 0.48 * a;
+
+    // Panel bg
+    ctx.fillStyle = `rgba(12,12,12,${a * 0.97})`;
+    ctx.strokeStyle = `rgba(252,225,132,${a * 0.08})`;
+    ctx.lineWidth = 1;
+    const px = W / 2 - ps / 2, py = H / 2 - ps / 2;
+    ctx.beginPath();
+    ctx.roundRect(px, py, ps, ps, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    const entry = getEntry(activeIdx);
+
+    // Large glyph (shifted up to make room for text)
+    drawGlyphCell(W / 2, H / 2 - ps * 0.1, ps * 0.65, activeIdx, t, false, true);
+
+    ctx.textAlign = 'center';
+
+    // Character name
+    ctx.globalAlpha = a * 0.85;
+    ctx.fillStyle = '#FCE184';
+    ctx.font = '800 ' + Math.round(ps * 0.09) + 'px Urbanist, sans-serif';
+    ctx.fillText(entry.n, W / 2, H / 2 + ps * 0.3);
+
+    // Meaning quote
+    ctx.globalAlpha = a * 0.3;
+    ctx.font = '300 ' + Math.round(ps * 0.04) + 'px Urbanist, sans-serif';
+    ctx.fillText(entry.m, W / 2, H / 2 + ps * 0.38);
+
+    // Radish index label
+    ctx.globalAlpha = a * 0.12;
+    ctx.font = '300 ' + Math.round(ps * 0.03) + 'px Urbanist, sans-serif';
+    ctx.fillText(`RADISH  #${String(activeIdx).padStart(3, '0')}`, W / 2, H / 2 + ps * 0.46);
+    ctx.globalAlpha = 1;
+  }
+
+  requestAnimationFrame(frame);
+}
+frame();
+</script>
+</body>
+</html>
